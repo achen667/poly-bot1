@@ -1,0 +1,59 @@
+# Market Making Bot Configuration
+
+# Price feed source: "binance" or "kraken"
+price_source: binance
+
+# Markets to trade
+markets:
+  - crypto: btc
+    symbol: BTCUSDT          # Binance symbol
+    interval: "5m"
+    interval_seconds: 300
+    base_ts: 1776049200      # Known valid market-start timestamp anchor
+    params_file: params/btc_5m.json
+
+strategy:
+  base_spread: 0.08          # s — half-spread in price units (1 cent)
+  order_size: 5.0            # Shares per quote
+  fv_change_threshold: 0.005 # Min fair-value change to trigger cancel+replace
+  max_fair_value_staleness_ms: 2000
+
+risk:
+  max_position_per_token: 10
+  max_open_orders: 2
+  kill_switch_file: "./KILL"  # Presence of file halts quoting
+
+signals:
+  - type: constant_spread     # Trivial signal: spread_adjustment=0
+
+# CLOB connection
+clob:
+  host: "https://clob.polymarket.com"
+  chain_id: 137
+  keystore_path: "./keystore.json"           # Path to encrypted keystore.json
+  gnosis_safe_address: "0x0C5dF2e4f8f7670bF3b374409F6a5E1Dd7582B59"     # Your Polymarket proxy wallet address
+  password: null              # null = prompt interactively
+
+# Binance feed (used when price_source: binance)
+binance:
+  use_futures: true
+  gk_fetch_minutes: 60
+
+# Kraken feed (used when price_source: kraken)
+kraken:
+  use_futures: false
+  gk_fetch_minutes: 60
+
+# Polymarket feed
+polymarket:
+  ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market"
+  user_ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/user"
+  gamma_api_base: "https://gamma-api.polymarket.com"
+
+# Runtime
+runtime:
+  dry_run: true               # Log orders without actually placing them
+  use_uvloop: false            # Use uvloop for lower latency (Linux/macOS)
+  log_level: INFO
+  log_file: ./log/running.log               # null = stdout only
+  metrics_interval_seconds: 60 # How often to log p50/p95/p99 latency

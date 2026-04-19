@@ -1,0 +1,10 @@
+{
+  "gk_window": 20,
+  "iv_ewma_halflife": 3,
+  "iv_cutoff_seconds": 60,
+  "iv_carry_weight": 0.95,
+  "blend_halflife": 10,
+  "sigma_floor": 0.1,
+  "sigma_cap": 10.0,
+  "_comment": "BTC 15m calibrated params. MAE_all=0.01389, MAE_bs_consistent=0.00865, n_markets=81"
+}
