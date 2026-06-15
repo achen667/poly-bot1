@@ -1,5 +1,5 @@
 """
-kraken_feed.py — Threaded Kraken spot/futures 1m price feed.
+kraken_feed.py — Threaded Kraken spot/futures 1m feed plus optional BBO midprice.
 
 Same interface as BinanceFeed: current_price, get_gk_vol, get_strike_at,
 fetch_strike_rest, start, stop, wait_ready.
@@ -7,6 +7,7 @@ fetch_strike_rest, start, stop, wait_ready.
 Spot mode uses Kraken WebSocket v2 OHLC and REST OHLC.
 Futures mode uses Kraken Futures ticker WebSocket and synthesizes 1m bars from
 the live ticker stream, while REST strike fallback uses recent ticker history.
+In book_mid mode, live price comes from spot BBO ticker or futures book top.
 """
 from __future__ import annotations
 
@@ -112,11 +113,13 @@ class KrakenFeed:
         symbol: str,
         buffer_minutes: int = 60,
         use_futures: bool = False,
+        live_price_mode: Optional[str] = None,
         on_price_update: Optional[Callable[[float], None]] = None,
     ) -> None:
         self.symbol = symbol.upper()
         self.buffer_minutes = buffer_minutes
         self.use_futures = use_futures
+        self.live_price_mode = live_price_mode or ("ticker" if use_futures else "ohlc_close")
         self._ws_symbol = _to_ws_symbol(symbol)
         self._rest_pair = _to_rest_pair(symbol)
         self._futures_product_id = _to_futures_product_id(symbol)
@@ -133,6 +136,8 @@ class KrakenFeed:
 
         self._live_bar: Optional[dict] = None
         self._live_interval_begin: Optional[str] = None
+        self._futures_bids: dict[float, float] = {}
+        self._futures_asks: dict[float, float] = {}
 
     def start(self) -> None:
         self._bootstrap_rest()
@@ -236,6 +241,12 @@ class KrakenFeed:
                             "feed": "ticker",
                             "product_ids": [self._futures_product_id],
                         }))
+                        if self.live_price_mode == "book_mid":
+                            await ws.send(json.dumps({
+                                "event": "subscribe",
+                                "feed": "book",
+                                "product_ids": [self._futures_product_id],
+                            }))
                     else:
                         await ws.send(json.dumps({
                             "method": "subscribe",
@@ -245,6 +256,15 @@ class KrakenFeed:
                                 "interval": 1,
                             },
                         }))
+                        if self.live_price_mode == "book_mid":
+                            await ws.send(json.dumps({
+                                "method": "subscribe",
+                                "params": {
+                                    "channel": "ticker",
+                                    "symbol": [self._ws_symbol],
+                                    "event_trigger": "bbo",
+                                },
+                            }))
                     delay = 1
                     async for raw in ws:
                         if self._stop_event.is_set():
@@ -273,7 +293,11 @@ class KrakenFeed:
         except Exception:
             return
 
-        if msg.get("channel") != "ohlc":
+        channel = msg.get("channel")
+        if channel == "ticker":
+            self._handle_spot_ticker_message(msg)
+            return
+        if channel != "ohlc":
             return
         if msg.get("type") not in ("snapshot", "update"):
             return
@@ -295,7 +319,8 @@ class KrakenFeed:
 
         with self._lock:
             old_price = self._current_price
-            self._current_price = bar["close"]
+            if self.live_price_mode != "book_mid":
+                self._current_price = bar["close"]
 
             if interval_begin != self._live_interval_begin:
                 if self._live_bar is not None:
@@ -306,8 +331,36 @@ class KrakenFeed:
 
             self._live_bar = bar
 
-        if self._on_price_update and bar["close"] != old_price:
+        if (
+            self.live_price_mode != "book_mid"
+            and self._on_price_update
+            and bar["close"] != old_price
+        ):
             self._on_price_update(bar["close"])
+
+    def _handle_spot_ticker_message(self, msg: dict) -> None:
+        if msg.get("type") not in ("snapshot", "update"):
+            return
+        data = msg.get("data")
+        if not data:
+            return
+
+        d = data[0]
+        try:
+            bid = float(d["bid"])
+            ask = float(d["ask"])
+        except (KeyError, TypeError, ValueError):
+            return
+        mid = _valid_midpoint(bid, ask)
+        if mid is None:
+            return
+
+        with self._lock:
+            old_price = self._current_price
+            self._current_price = mid
+
+        if self._on_price_update and mid != old_price:
+            self._on_price_update(mid)
 
     def _handle_futures_message(self, raw: str) -> None:
         try:
@@ -315,7 +368,11 @@ class KrakenFeed:
         except Exception:
             return
 
-        if msg.get("feed") != "ticker":
+        feed = msg.get("feed")
+        if feed in ("book_snapshot", "book"):
+            self._handle_futures_book_message(msg)
+            return
+        if feed != "ticker":
             return
         if msg.get("product_id") != self._futures_product_id:
             return
@@ -332,7 +389,8 @@ class KrakenFeed:
 
         with self._lock:
             old_price = self._current_price
-            self._current_price = price_f
+            if self.live_price_mode != "book_mid":
+                self._current_price = price_f
 
             if self._live_bar is None or self._live_bar["open_time"] != bar_time_ms:
                 if self._live_bar is not None:
@@ -354,8 +412,50 @@ class KrakenFeed:
                 self._live_bar["close"] = price_f
                 self._live_bar["volume"] = volume
 
-        if self._on_price_update and price_f != old_price:
+        if (
+            self.live_price_mode != "book_mid"
+            and self._on_price_update
+            and price_f != old_price
+        ):
             self._on_price_update(price_f)
+
+    def _handle_futures_book_message(self, msg: dict) -> None:
+        if msg.get("product_id") != self._futures_product_id:
+            return
+
+        with self._lock:
+            old_price = self._current_price
+
+            if msg.get("feed") == "book_snapshot":
+                self._futures_bids = _levels_from_snapshot(msg.get("bids", []))
+                self._futures_asks = _levels_from_snapshot(msg.get("asks", []))
+            else:
+                try:
+                    side = msg["side"]
+                    price = float(msg["price"])
+                    qty = float(msg["qty"])
+                except (KeyError, TypeError, ValueError):
+                    return
+                if side == "buy":
+                    levels = self._futures_bids
+                elif side == "sell":
+                    levels = self._futures_asks
+                else:
+                    return
+                if qty <= 0:
+                    levels.pop(price, None)
+                else:
+                    levels[price] = qty
+
+            bid = max(self._futures_bids) if self._futures_bids else math.nan
+            ask = min(self._futures_asks) if self._futures_asks else math.nan
+            mid = _valid_midpoint(bid, ask)
+            if mid is None:
+                return
+            self._current_price = mid
+
+        if self._on_price_update and mid != old_price:
+            self._on_price_update(mid)
 
     def _bootstrap_rest(self) -> None:
         if self.use_futures:
@@ -462,3 +562,24 @@ def _parse_rest_bar(row: list) -> dict:
         "close": float(row[4]),
         "volume": float(row[6]),
     }
+
+
+def _levels_from_snapshot(levels: list[dict]) -> dict[float, float]:
+    out: dict[float, float] = {}
+    for level in levels:
+        try:
+            price = float(level["price"])
+            qty = float(level["qty"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if price > 0 and qty > 0:
+            out[price] = qty
+    return out
+
+
+def _valid_midpoint(bid: float, ask: float) -> Optional[float]:
+    if not (math.isfinite(bid) and math.isfinite(ask)):
+        return None
+    if bid <= 0 or ask <= 0 or bid > ask:
+        return None
+    return (bid + ask) / 2.0

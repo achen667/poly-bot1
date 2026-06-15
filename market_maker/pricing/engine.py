@@ -14,7 +14,7 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from ..config import MarketSpec
 from .polymarket_feed import PolymarketFeed, OrderbookSnapshot
@@ -45,6 +45,7 @@ class FairValueUpdate:
     spot: float             # current BTC price
     timestamp: float        # time.monotonic() when computed
     seconds_to_expiry: int
+    current_iv: Optional[float] = None  # smoothed implied vol from current Polymarket price
 
 
 class PricingEngine:
@@ -63,12 +64,14 @@ class PricingEngine:
         poly_feed: PolymarketFeed,
         fv_queue: asyncio.Queue,
         gamma_api_base: str = "https://gamma-api.polymarket.com",
+        dashboard_state: Optional[Any] = None,
     ) -> None:
         self.spec = spec
         self.price_feed = price_feed
         self.poly = poly_feed
         self.fv_queue = fv_queue
         self.gamma_api_base = gamma_api_base
+        self.dashboard = dashboard_state
 
         self.market: Optional[MarketInfo] = None
         self.model: Optional[RealtimeVolModel] = None
@@ -139,6 +142,7 @@ class PricingEngine:
         yes_mid = self.poly.get_mid(self.market.yes_token_id)
 
         sigma, model_price = self.model.tick(now_ts, spot, sigma_gk, yes_mid)
+        current_iv = self.model.terminal_iv
 
         if not math.isfinite(model_price):
             return
@@ -156,7 +160,10 @@ class PricingEngine:
             spot=spot,
             timestamp=time.monotonic(),
             seconds_to_expiry=seconds_to_expiry,
+            current_iv=current_iv,
         )
+        if self.dashboard is not None:
+            self.dashboard.record_fair_value(update)
 
         # Bounded queue, drop oldest if full
         if self.fv_queue.full():
@@ -194,6 +201,15 @@ class PricingEngine:
         )
 
         self.poly.add_tokens(self.market.yes_token_id, self.market.no_token_id)
+        if self.dashboard is not None:
+            self.dashboard.register_active_market(
+                key=self.spec.state_key,
+                slug=self.market.slug,
+                condition_id=self.market.condition_id,
+                yes_token_id=self.market.yes_token_id,
+                no_token_id=self.market.no_token_id,
+                neg_risk=self.market.neg_risk,
+            )
         logger.info("Pricing engine monitoring: %s", self.market.slug)
 
     async def _roll_market(self) -> None:
@@ -243,6 +259,15 @@ class PricingEngine:
             old_ids=[old_yes, old_no],
             new_ids=[self.market.yes_token_id, self.market.no_token_id],
         )
+        if self.dashboard is not None:
+            self.dashboard.register_active_market(
+                key=self.spec.state_key,
+                slug=self.market.slug,
+                condition_id=self.market.condition_id,
+                yes_token_id=self.market.yes_token_id,
+                no_token_id=self.market.no_token_id,
+                neg_risk=self.market.neg_risk,
+            )
         self._last_fv = math.nan
         logger.info("Now monitoring: %s", self.market.slug)
 

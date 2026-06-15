@@ -58,12 +58,14 @@ class ClobConfig:
 class BinanceConfig:
     use_futures: bool = True
     gk_fetch_minutes: int = 60
+    live_price_mode: str = ""
 
 
 @dataclass(frozen=True)
 class KrakenConfig:
     use_futures: bool = False
     gk_fetch_minutes: int = 60
+    live_price_mode: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,9 @@ class RuntimeConfig:
     log_level: str = "INFO"
     log_file: Optional[str] = None
     metrics_interval_seconds: int = 60
+    web_ui_enabled: bool = False
+    web_ui_host: str = "127.0.0.1"
+    web_ui_port: int = 8765
 
 
 @dataclass

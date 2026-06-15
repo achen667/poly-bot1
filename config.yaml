@@ -13,7 +13,7 @@ markets:
     params_file: params/btc_5m.json
 
 strategy:
-  base_spread: 0.08          # s — half-spread in price units (1 cent)
+  base_spread: 0.5      # s — half-spread in price units (1 cent)
   order_size: 5.0            # Shares per quote
   fv_change_threshold: 0.005 # Min fair-value change to trigger cancel+replace
   max_fair_value_staleness_ms: 2000
@@ -38,11 +38,13 @@ clob:
 binance:
   use_futures: true
   gk_fetch_minutes: 60
+  live_price_mode: book_mid
 
 # Kraken feed (used when price_source: kraken)
 kraken:
   use_futures: false
   gk_fetch_minutes: 60
+  live_price_mode: book_mid
 
 # Polymarket feed
 polymarket:
@@ -57,3 +59,6 @@ runtime:
   log_level: INFO
   log_file: ./log/running.log               # null = stdout only
   metrics_interval_seconds: 60 # How often to log p50/p95/p99 latency
+  web_ui_enabled: true
+  web_ui_host: "127.0.0.1"
+  web_ui_port: 8765

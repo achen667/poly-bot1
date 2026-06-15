@@ -96,10 +96,12 @@ clob:
 binance:
   use_futures: true
   gk_fetch_minutes: 60
+  live_price_mode: book_mid
 
 kraken:
   use_futures: false
   gk_fetch_minutes: 60
+  live_price_mode: book_mid
 
 runtime:
   dry_run: true              # Log without placing real orders
@@ -142,6 +144,10 @@ kraken:
 ```
 
 In this mode the bot maps symbols like `BTCUSDT -> PI_XBTUSD` and builds 1-minute bars from the Kraken Futures ticker stream.
+
+### Live Crypto Price
+
+Set `live_price_mode: book_mid` under `binance` or `kraken` to quote from the external exchange top-of-book midpoint. The bot still keeps 1-minute bars for GK volatility and strike lookup, but `current_price` and quote refreshes follow BBO changes.
 
 ### Kill Switch
 Create the kill switch file to immediately cancel all orders and halt quoting:

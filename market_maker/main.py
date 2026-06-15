@@ -44,6 +44,7 @@ from .execution.order_manager import OrderManager
 from .strategy.quoter import Quoter
 from .state.reconciler import Reconciler
 from .risk.limits import RiskManager
+from .dashboard import DashboardServer, DashboardState
 from .utils.logging import (
     setup_async_logging,
     shutdown_logging,
@@ -51,6 +52,10 @@ from .utils.logging import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _quote_price_key(quotes) -> tuple[tuple[str, float], ...]:
+    return tuple(sorted((q.token_id, q.price) for q in quotes))
 
 
 class MarketMakingBot:
@@ -61,6 +66,17 @@ class MarketMakingBot:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self.latency = LatencyTracker("critical_path")
+        self.dashboard = DashboardState(
+            price_source=config.price_source,
+            dry_run=config.runtime.dry_run,
+        )
+        self._dashboard_server: Optional[DashboardServer] = None
+        for spec in config.markets:
+            self.dashboard.register_configured_market(
+                key=spec.state_key,
+                symbol=spec.symbol,
+                interval=spec.interval,
+            )
 
         # --- Data feeds (shared) ---
         self._price_feeds: dict[str, BinanceFeed | KrakenFeed] = {}
@@ -86,6 +102,7 @@ class MarketMakingBot:
 
         # --- Last fair values for threshold check ---
         self._last_fv: dict[str, float] = {}  # market_slug -> last fair value
+        self._last_quote_prices: dict[str, tuple[tuple[str, float], ...]] = {}
 
     async def run(self) -> None:
         """Main entry point — runs until interrupted."""
@@ -118,10 +135,22 @@ class MarketMakingBot:
         # 4. Risk manager
         self._risk = RiskManager(cfg.risk)
 
-        # 5. Create data feed callback that notifies pricing engines
-        def on_data_change(token_or_price):
+        # 5. Create data feed callbacks that notify pricing engines and dashboard
+        def notify_pricing_engines(token_or_price) -> None:
             for engine in self._pricing_engines:
                 engine.notify_data_change(str(token_or_price))
+
+        def on_price_update(symbol: str, price: float) -> None:
+            self.dashboard.update_external_price(symbol, price)
+            notify_pricing_engines(price)
+
+        def on_poly_book_update(token_id: str) -> None:
+            if self._poly_feed is not None:
+                self.dashboard.update_polymarket_snapshot(
+                    token_id,
+                    self._poly_feed.get_snapshot(token_id),
+                )
+            notify_pricing_engines(token_id)
 
         # 6. Start price feeds (one per unique symbol)
         for spec in cfg.markets:
@@ -131,21 +160,24 @@ class MarketMakingBot:
                         symbol=spec.symbol,
                         buffer_minutes=cfg.kraken.gk_fetch_minutes,
                         use_futures=cfg.kraken.use_futures,
-                        on_price_update=on_data_change,
+                        live_price_mode=cfg.kraken.live_price_mode or None,
+                        on_price_update=lambda price, symbol=spec.symbol: on_price_update(symbol, price),
                     )
                 else:
                     feed = BinanceFeed(
                         symbol=spec.symbol,
                         buffer_minutes=cfg.binance.gk_fetch_minutes,
                         use_futures=cfg.binance.use_futures,
-                        on_price_update=on_data_change,
+                        live_price_mode=cfg.binance.live_price_mode or "kline_close",
+                        on_price_update=lambda price, symbol=spec.symbol: on_price_update(symbol, price),
                     )
                 self._price_feeds[spec.symbol] = feed
 
         # 7. Start Polymarket feed (shared)
         self._poly_feed = PolymarketFeed(
             ws_url=cfg.polymarket.ws_url,
-            on_book_update=on_data_change,
+            clob_url=cfg.clob.host,
+            on_book_update=on_poly_book_update,
         )
 
         # 8. Create pricing engines
@@ -156,6 +188,7 @@ class MarketMakingBot:
                 poly_feed=self._poly_feed,
                 fv_queue=self._fv_queue,
                 gamma_api_base=cfg.polymarket.gamma_api_base,
+                dashboard_state=self.dashboard,
             )
             self._pricing_engines.append(engine)
 
@@ -180,6 +213,19 @@ class MarketMakingBot:
         # --- Start all tasks ---
         logger.info("Starting market making bot...")
 
+        if cfg.runtime.web_ui_enabled:
+            self._dashboard_server = DashboardServer(
+                state=self.dashboard,
+                host=cfg.runtime.web_ui_host,
+                port=cfg.runtime.web_ui_port,
+            )
+            await self._dashboard_server.start()
+            logger.info(
+                "Dashboard running at http://%s:%d",
+                cfg.runtime.web_ui_host,
+                cfg.runtime.web_ui_port,
+            )
+
         # Start feeds (threaded — sync calls, never block event loop)
         for feed in self._price_feeds.values():
             feed.start()
@@ -190,6 +236,7 @@ class MarketMakingBot:
             ready = feed.wait_ready(timeout=30)
             if not ready:
                 logger.warning("%s bootstrap timed out", sym)
+            self.dashboard.update_external_price(sym, feed.current_price)
 
         # Start order manager sender/canceller tasks
         await self._order_manager.start()
@@ -245,18 +292,29 @@ class MarketMakingBot:
             slug = update.market_slug
 
             # --- Threshold check: skip if change is too small ---
-            last_fv = self._last_fv.get(slug, math.nan)
-            if math.isfinite(last_fv):
-                change = abs(update.fair_value - last_fv)
-                if change < self.config.strategy.fv_change_threshold:
-                    continue
+            if not self._uses_book_mid_price():
+                last_fv = self._last_fv.get(slug, math.nan)
+                if math.isfinite(last_fv):
+                    change = abs(update.fair_value - last_fv)
+                    if change < self.config.strategy.fv_change_threshold:
+                        self.dashboard.record_threshold_skip(
+                            slug,
+                            change,
+                            self.config.strategy.fv_change_threshold,
+                        )
+                        continue
 
-            self._last_fv[slug] = update.fair_value
+                self._last_fv[slug] = update.fair_value
 
             # --- Staleness check ---
             age_ms = (time.monotonic() - update.timestamp) * 1000
             if age_ms > self.config.strategy.max_fair_value_staleness_ms:
                 logger.warning("Stale FV update for %s (%.0fms old) — skipping", slug, age_ms)
+                self.dashboard.record_status(
+                    slug,
+                    "stale_fv_update",
+                    f"age_ms={age_ms:.0f}",
+                )
                 continue
 
             # --- Kill switch check (O(1) bool read) ---
@@ -265,16 +323,10 @@ class MarketMakingBot:
                 all_ids = self._reconciler.get_all_open_order_ids()
                 if all_ids:
                     self._order_manager.dispatch_cancels(all_ids, update.timestamp)
+                self.dashboard.record_status(slug, "kill_switch_active")
                 continue
 
-            # --- Step 1: Cancel all live orders for this market ---
-            yes_ids = self._reconciler.get_open_order_ids(update.yes_token_id)
-            no_ids = self._reconciler.get_open_order_ids(update.no_token_id)
-            cancel_ids = yes_ids + no_ids
-            if cancel_ids:
-                self._order_manager.dispatch_cancels(cancel_ids, update.timestamp)
-
-            # --- Step 2: Compute desired quotes ---
+            # --- Step 1: Compute desired quotes ---
             # Fetch tick size (cached)
             tick_size = await self._get_tick_size(update.yes_token_id)
             tick_float = float(tick_size)
@@ -305,7 +357,29 @@ class MarketMakingBot:
 
             if decision.skip_reason:
                 logger.debug("Skip quoting %s: %s", slug, decision.skip_reason)
+                self.dashboard.record_quote_decision(
+                    update=update,
+                    decision=decision,
+                    approved_quotes=[],
+                    tick_size=tick_size,
+                    position_yes=pos_yes,
+                    position_no=pos_no,
+                    status="quote_skipped",
+                    reason=decision.skip_reason,
+                )
                 continue
+
+            quote_prices = _quote_price_key(decision.quotes)
+            yes_ids = self._reconciler.get_open_order_ids(update.yes_token_id)
+            no_ids = self._reconciler.get_open_order_ids(update.no_token_id)
+            cancel_ids = yes_ids + no_ids
+            if self._last_quote_prices.get(slug) == quote_prices and cancel_ids:
+                self.dashboard.record_status(slug, "quote_unchanged")
+                continue
+
+            # --- Step 2: Cancel all live orders for this market ---
+            if cancel_ids:
+                self._order_manager.dispatch_cancels(cancel_ids, update.timestamp)
 
             # --- Step 3: Risk check per quote, then dispatch ---
             open_count = self._reconciler.get_open_order_count()
@@ -329,6 +403,20 @@ class MarketMakingBot:
                 self._order_manager.dispatch_orders(
                     approved_quotes, tick_size, update.neg_risk, update.timestamp
                 )
+                self._last_quote_prices[slug] = _quote_price_key(approved_quotes)
+
+            status = "quoted" if approved_quotes else "risk_blocked"
+            reason = "" if approved_quotes else "all desired quotes blocked by risk"
+            self.dashboard.record_quote_decision(
+                update=update,
+                decision=decision,
+                approved_quotes=approved_quotes,
+                tick_size=tick_size,
+                position_yes=pos_yes,
+                position_no=pos_no,
+                status=status,
+                reason=reason,
+            )
 
             logger.info(
                 "[%s] fv=%.4f spread=%.4f yes_bid=%.4f no_bid=%.4f "
@@ -338,6 +426,11 @@ class MarketMakingBot:
                 decision.quotes[1].price if len(decision.quotes) > 1 else 0,
                 len(cancel_ids), len(approved_quotes),
             )
+
+    def _uses_book_mid_price(self) -> bool:
+        if self.config.price_source == "kraken":
+            return self.config.kraken.live_price_mode == "book_mid"
+        return self.config.binance.live_price_mode == "book_mid"
 
     async def _get_tick_size(self, token_id: str) -> str:
         """Cached tick size fetch. First call hits REST, subsequent reads cache."""
@@ -390,6 +483,8 @@ class MarketMakingBot:
                 logger.error("Failed to cancel orders on shutdown: %s", exc)
 
         # Stop components in reverse order
+        if self._dashboard_server:
+            await self._dashboard_server.stop()
         for engine in self._pricing_engines:
             await engine.stop()
         if self._reconciler:
@@ -431,6 +526,9 @@ def main() -> None:
             log_level=config.runtime.log_level,
             log_file=config.runtime.log_file,
             metrics_interval_seconds=config.runtime.metrics_interval_seconds,
+            web_ui_enabled=config.runtime.web_ui_enabled,
+            web_ui_host=config.runtime.web_ui_host,
+            web_ui_port=config.runtime.web_ui_port,
         )
 
     # Setup logging
