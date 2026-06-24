@@ -12,14 +12,15 @@ import json
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from ..config import MarketSpec
 from .polymarket_feed import PolymarketFeed, OrderbookSnapshot
 from .realtime_model import RealtimeVolModel
-from .vol_model_core import VolModelParams
+from .vol_estimator import MultiScaleEWMAVol
+from .vol_model_core import SECONDS_PER_YEAR, VolModelParams
 from .market_discovery import (
     MarketInfo,
     current_market_slug_ts,
@@ -41,11 +42,13 @@ class FairValueUpdate:
     condition_id: str
     neg_risk: bool
     fair_value: float       # model price for YES token in [0, 1]
-    sigma: float            # final blended vol
+    sigma: float            # EWMA annualized vol
     spot: float             # current BTC price
     timestamp: float        # time.monotonic() when computed
     seconds_to_expiry: int
     current_iv: Optional[float] = None  # smoothed implied vol from current Polymarket price
+    vol_state: dict = field(default_factory=dict)
+    is_spiking: bool = False
 
 
 class PricingEngine:
@@ -62,6 +65,7 @@ class PricingEngine:
         spec: MarketSpec,
         price_feed,  # BinanceFeed | KrakenFeed — same interface
         poly_feed: PolymarketFeed,
+        vol_estimator: MultiScaleEWMAVol,
         fv_queue: asyncio.Queue,
         gamma_api_base: str = "https://gamma-api.polymarket.com",
         dashboard_state: Optional[Any] = None,
@@ -69,6 +73,7 @@ class PricingEngine:
         self.spec = spec
         self.price_feed = price_feed
         self.poly = poly_feed
+        self.vol_estimator = vol_estimator
         self.fv_queue = fv_queue
         self.gamma_api_base = gamma_api_base
         self.dashboard = dashboard_state
@@ -138,16 +143,16 @@ class PricingEngine:
     def _compute_and_push(self, now_ts: int) -> None:
         """Pure in-memory computation — safe for hot path."""
         spot = self.price_feed.current_price
-        sigma_gk = self.price_feed.get_gk_vol(self.params.gk_window)
         yes_mid = self.poly.get_mid(self.market.yes_token_id)
+        seconds_to_expiry = max(0, self.market.end_ts - now_ts)
+        tau_years = seconds_to_expiry / SECONDS_PER_YEAR
+        sigma_estimate = self.vol_estimator.sigma_for_tau(tau_years)
 
-        sigma, model_price = self.model.tick(now_ts, spot, sigma_gk, yes_mid)
+        sigma, model_price = self.model.tick(now_ts, spot, sigma_estimate, yes_mid)
         current_iv = self.model.terminal_iv
 
         if not math.isfinite(model_price):
             return
-
-        seconds_to_expiry = max(0, self.market.end_ts - now_ts)
 
         update = FairValueUpdate(
             market_slug=self.market.slug,
@@ -161,6 +166,8 @@ class PricingEngine:
             timestamp=time.monotonic(),
             seconds_to_expiry=seconds_to_expiry,
             current_iv=current_iv,
+            vol_state=self.vol_estimator.state_dict(),
+            is_spiking=self.vol_estimator.is_spiking,
         )
         if self.dashboard is not None:
             self.dashboard.record_fair_value(update)

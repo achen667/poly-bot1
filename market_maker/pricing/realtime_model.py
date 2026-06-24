@@ -1,5 +1,5 @@
 """
-realtime_model.py — Stateful real-time adaptive vol model.
+realtime_model.py — Stateful real-time binary pricing model.
 
 Pure computation — call tick() with fresh data, get back (sigma, fair_value).
 No I/O, no async. Safe to call from the hot path.
@@ -35,7 +35,6 @@ class RealtimeVolModel:
         self.K = K
 
         self._iv_ewma: Optional[float] = None
-        self._last_sigma_gk: Optional[float] = None
         self._prev_iv = prev_iv_terminal
         self._iv_ewma_halflife = params.iv_ewma_halflife
         self._last_tick_ts: Optional[int] = None
@@ -50,13 +49,11 @@ class RealtimeVolModel:
         self,
         now_ts: int,
         spot: float,
-        sigma_gk: float,
+        sigma: float,
         poly_mid: float,
     ) -> tuple[float, float]:
-        """Update model state and return (sigma_final, model_price_yes)."""
-        if math.isfinite(sigma_gk):
-            self._last_sigma_gk = sigma_gk
-        effective_sigma_gk = self._last_sigma_gk if self._last_sigma_gk else math.nan
+        """Update IV observability state and return (sigma, model_price_yes)."""
+        effective_sigma = sigma if math.isfinite(sigma) else math.nan
 
         # Seed IV EWMA on first tick
         if self._iv_ewma is None:
@@ -64,10 +61,10 @@ class RealtimeVolModel:
                 seed = (
                     self.params.iv_carry_weight * self._prev_iv
                     + (1 - self.params.iv_carry_weight)
-                    * (effective_sigma_gk if math.isfinite(effective_sigma_gk) else 1.0)
+                    * (effective_sigma if math.isfinite(effective_sigma) else 1.0)
                 )
             else:
-                seed = effective_sigma_gk if math.isfinite(effective_sigma_gk) else 1.0
+                seed = effective_sigma if math.isfinite(effective_sigma) else 1.0
             self._iv_ewma = seed
 
         # Extract raw IV from poly_mid
@@ -93,26 +90,15 @@ class RealtimeVolModel:
 
         self._last_tick_ts = now_ts
 
-        # Adaptive blend
-        t_elapsed = now_ts - self.market_start_ts
-        alpha = math.exp(-t_elapsed / self.params.blend_halflife)
-
-        if not math.isfinite(effective_sigma_gk):
-            sigma_final = math.nan
-        else:
-            sigma_raw = alpha * effective_sigma_gk + (1 - alpha) * self._iv_ewma
-            sigma_final = max(self.params.sigma_floor,
-                              min(self.params.sigma_cap, sigma_raw))
-
         # BS binary price
-        if math.isfinite(sigma_final) and math.isfinite(spot) and tau > 0:
-            model_price = binary_yes_probability(spot, self.K, sigma_final, tau)
+        if math.isfinite(effective_sigma) and math.isfinite(spot) and tau > 0:
+            model_price = binary_yes_probability(spot, self.K, effective_sigma, tau)
         elif tau <= 0:
             model_price = float(spot > self.K)
         else:
             model_price = math.nan
 
-        return sigma_final, model_price
+        return effective_sigma, model_price
 
     @property
     def terminal_iv(self) -> Optional[float]:

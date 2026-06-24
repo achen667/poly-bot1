@@ -48,7 +48,8 @@ def round_down_to_tick(price: float, tick_size: float) -> float:
         return price
     # Determine decimal places from tick_size to avoid float representation issues
     decimals = len(f"{tick_size:.10f}".rstrip("0").split(".")[1]) if tick_size < 1 else 0
-    return round(math.floor(round(price, decimals + 2) / tick_size) * tick_size, decimals)
+    scaled = round(price, decimals + 2) / tick_size
+    return round(math.floor(scaled + 1e-12) * tick_size, decimals)
 
 
 class Quoter:
@@ -88,6 +89,7 @@ class Quoter:
         no_best_ask: float = math.nan,
         position_yes: float = 0.0,
         position_no: float = 0.0,
+        spread_multiplier: float = 1.0,
     ) -> QuoteDecision:
         """
         Compute desired quotes given current fair value and market state.
@@ -117,7 +119,7 @@ class Quoter:
                 final_spread=0.0, skip_reason="signal vetoed quoting",
             )
 
-        final_spread = self.config.base_spread + agg.spread_adjustment
+        final_spread = (self.config.base_spread + agg.spread_adjustment) * spread_multiplier
         final_size = self.config.order_size * agg.size_multiplier
 
         # Validate fair value

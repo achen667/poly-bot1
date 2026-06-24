@@ -115,6 +115,25 @@ class TestQuoter:
         yes_bid = next(q for q in decision.quotes if q.token_id == "YES")
         assert yes_bid.price == 0.485
 
+    def test_spread_multiplier_widens_quotes(self):
+        q = make_quoter(base_spread=0.01)
+        decision = q.compute_quotes(
+            fair_value=0.50,
+            sigma=0.5,
+            spot=50000,
+            seconds_to_expiry=300,
+            yes_token_id="YES",
+            no_token_id="NO",
+            tick_size=0.01,
+            spread_multiplier=3.0,
+        )
+
+        assert decision.final_spread == 0.03
+        yes_bid = next(q for q in decision.quotes if q.token_id == "YES")
+        no_bid = next(q for q in decision.quotes if q.token_id == "NO")
+        assert yes_bid.price == 0.47
+        assert no_bid.price == 0.47
+
     def test_invalid_fv_nan(self):
         q = make_quoter()
         decision = q.compute_quotes(

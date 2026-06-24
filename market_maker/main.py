@@ -39,6 +39,7 @@ from .pricing.binance_feed import BinanceFeed
 from .pricing.kraken_feed import KrakenFeed
 from .pricing.polymarket_feed import PolymarketFeed
 from .pricing.engine import PricingEngine, FairValueUpdate
+from .pricing.vol_estimator import MultiScaleEWMAVol
 from .execution.clob_wrapper import ClobClientWrapper
 from .execution.order_manager import OrderManager
 from .strategy.quoter import Quoter
@@ -80,6 +81,7 @@ class MarketMakingBot:
 
         # --- Data feeds (shared) ---
         self._price_feeds: dict[str, BinanceFeed | KrakenFeed] = {}
+        self._vol_estimators: dict[str, MultiScaleEWMAVol] = {}
         self._poly_feed: Optional[PolymarketFeed] = None
 
         # --- Per-market pricing engines ---
@@ -141,6 +143,7 @@ class MarketMakingBot:
                 engine.notify_data_change(str(token_or_price))
 
         def on_price_update(symbol: str, price: float) -> None:
+            self._vol_estimators[symbol].update(price, time.time())
             self.dashboard.update_external_price(symbol, price)
             notify_pricing_engines(price)
 
@@ -155,6 +158,7 @@ class MarketMakingBot:
         # 6. Start price feeds (one per unique symbol)
         for spec in cfg.markets:
             if spec.symbol not in self._price_feeds:
+                self._vol_estimators[spec.symbol] = MultiScaleEWMAVol()
                 if cfg.price_source == "kraken":
                     feed: BinanceFeed | KrakenFeed = KrakenFeed(
                         symbol=spec.symbol,
@@ -186,6 +190,7 @@ class MarketMakingBot:
                 spec=spec,
                 price_feed=self._price_feeds[spec.symbol],
                 poly_feed=self._poly_feed,
+                vol_estimator=self._vol_estimators[spec.symbol],
                 fv_queue=self._fv_queue,
                 gamma_api_base=cfg.polymarket.gamma_api_base,
                 dashboard_state=self.dashboard,
@@ -236,6 +241,8 @@ class MarketMakingBot:
             ready = feed.wait_ready(timeout=30)
             if not ready:
                 logger.warning("%s bootstrap timed out", sym)
+            if math.isfinite(feed.current_price) and feed.current_price > 0:
+                self._vol_estimators[sym].update(feed.current_price, time.time())
             self.dashboard.update_external_price(sym, feed.current_price)
 
         # Start order manager sender/canceller tasks
@@ -353,6 +360,25 @@ class MarketMakingBot:
                 no_best_ask=no_snap.best_ask,
                 position_yes=pos_yes,
                 position_no=pos_no,
+                spread_multiplier=3.0 if update.is_spiking else 1.0,
+            )
+
+            yes_bid = next(
+                (q.price for q in decision.quotes if q.token_id == update.yes_token_id),
+                math.nan,
+            )
+            no_bid = next(
+                (q.price for q in decision.quotes if q.token_id == update.no_token_id),
+                math.nan,
+            )
+            ask = 1 - no_bid if math.isfinite(no_bid) else math.nan
+            logger.info(
+                "reprice | %s | tau=%.0fs | fv=%.4f | bid=%.4f | ask=%.4f",
+                update.vol_state,
+                update.seconds_to_expiry,
+                update.fair_value,
+                yes_bid,
+                ask,
             )
 
             if decision.skip_reason:

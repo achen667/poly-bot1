@@ -51,7 +51,12 @@ def make_config() -> AppConfig:
     )
 
 
-def make_update(fair_value=0.5, timestamp=None) -> FairValueUpdate:
+def make_update(
+    fair_value=0.5,
+    timestamp=None,
+    is_spiking=False,
+    vol_state=None,
+) -> FairValueUpdate:
     return FairValueUpdate(
         market_slug="btc-updown-5m",
         yes_token_id="YES",
@@ -64,6 +69,8 @@ def make_update(fair_value=0.5, timestamp=None) -> FairValueUpdate:
         timestamp=time.monotonic() if timestamp is None else timestamp,
         seconds_to_expiry=120,
         current_iv=0.55,
+        vol_state=vol_state or {"sigma": 0.4, "is_spiking": is_spiking},
+        is_spiking=is_spiking,
     )
 
 
@@ -252,8 +259,10 @@ class FakeQuoter:
     def __init__(self, yes_price=0.49, no_price=0.48):
         self.yes_price = yes_price
         self.no_price = no_price
+        self.calls = []
 
     def compute_quotes(self, **kwargs):
+        self.calls.append(kwargs)
         return QuoteDecision(
             quotes=[
                 DesiredQuote("YES", "BUY", self.yes_price, 5.0),
@@ -287,6 +296,7 @@ async def test_decision_loop_records_quote_decisions():
     assert market["quotes"]["no"]["price"] == 0.48
     assert market["position_yes"] == 1.0
     assert market["position_no"] == 2.0
+    assert bot._quoter.calls[0]["spread_multiplier"] == 1.0
     assert bot._order_manager.orders
 
 
@@ -362,3 +372,26 @@ async def test_decision_loop_dispatches_when_rounded_quote_prices_change():
 
     assert bot._order_manager.cancels[0][0] == ["yes-order", "no-order"]
     assert bot._order_manager.orders
+
+
+@pytest.mark.asyncio
+async def test_decision_loop_uses_spike_spread_multiplier():
+    config = make_config()
+    config.binance = replace(config.binance, live_price_mode="book_mid")
+    bot = MarketMakingBot(config)
+    bot.dashboard.register_active_market("btc_5m", "btc-updown-5m", "COND", "YES", "NO", False)
+    bot.dashboard.record_fair_value(make_update(is_spiking=True))
+    bot._reconciler = FakeReconciler()
+    bot._risk = FakeRisk()
+    bot._poly_feed = FakePoly()
+    bot._order_manager = FakeOrderManager()
+    bot._quoter = FakeQuoter()
+    bot._tick_sizes["YES"] = "0.01"
+    await bot._fv_queue.put(make_update(is_spiking=True))
+
+    task = asyncio.create_task(bot._decision_loop())
+    await wait_until(lambda: bot.dashboard.snapshot()["markets"][0]["status"] == "quoted")
+    task.cancel()
+    await task
+
+    assert bot._quoter.calls[0]["spread_multiplier"] == 3.0
