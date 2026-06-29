@@ -28,6 +28,14 @@ class FakeClob:
         return {"canceled": order_ids}
 
 
+class FakeCancelToBBOTracker:
+    def __init__(self):
+        self.signals = []
+
+    def record_cancel_signal(self, token_id, ts_ns=None):
+        self.signals.append((token_id, ts_ns))
+
+
 class TestOrderManager:
     @pytest.fixture
     def manager(self):
@@ -57,6 +65,33 @@ class TestOrderManager:
         ts = time.monotonic()
         mgr.dispatch_cancels([], ts)
         assert mgr._cancel_queue.qsize() == 0
+
+    def test_dispatch_cancel_records_token_signals_after_queueing(self):
+        clob = FakeClob()
+        tracker = FakeCancelToBBOTracker()
+        mgr = OrderManager(clob=clob, dry_run=True, cancel_to_bbo_debug=tracker)
+
+        mgr.dispatch_cancels(
+            ["order1", "order2"],
+            time.monotonic(),
+            token_ids=["YES", "NO", "YES"],
+        )
+
+        assert mgr._cancel_queue.qsize() == 1
+        assert {token_id for token_id, _ in tracker.signals} == {"YES", "NO"}
+        assert all(ts_ns is not None for _, ts_ns in tracker.signals)
+
+    def test_dispatch_cancel_does_not_record_signal_when_queue_full(self):
+        clob = FakeClob()
+        tracker = FakeCancelToBBOTracker()
+        mgr = OrderManager(clob=clob, dry_run=True, cancel_to_bbo_debug=tracker)
+        mgr._cancel_queue = asyncio.Queue(maxsize=1)
+
+        mgr.dispatch_cancels(["order1"], time.monotonic(), token_ids=["YES"])
+        mgr.dispatch_cancels(["order2"], time.monotonic(), token_ids=["NO"])
+
+        assert mgr._cancel_queue.qsize() == 1
+        assert [token_id for token_id, _ in tracker.signals] == ["YES"]
 
     def test_latency_tracking(self, manager):
         mgr, _ = manager

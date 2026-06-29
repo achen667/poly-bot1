@@ -184,6 +184,37 @@ runtime:
     assert config.runtime.web_ui_port == 8765
 
 
+def test_config_loader_accepts_cancel_to_bbo_debug_fields(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+markets: []
+debug:
+  cancel_to_bbo:
+    enabled: true
+    verbose_events: true
+    max_samples: 123
+""",
+    )
+
+    config = load_config(config_path)
+
+    assert config.debug.cancel_to_bbo.enabled is True
+    assert config.debug.cancel_to_bbo.verbose_events is True
+    assert config.debug.cancel_to_bbo.max_samples == 123
+
+
+def test_config_loader_cancel_to_bbo_debug_defaults(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("markets: []\n")
+
+    config = load_config(config_path)
+
+    assert config.debug.cancel_to_bbo.enabled is False
+    assert config.debug.cancel_to_bbo.verbose_events is False
+    assert config.debug.cancel_to_bbo.max_samples == 2000
+
+
 async def wait_until(predicate, timeout=1.0):
     started = asyncio.get_running_loop().time()
     while asyncio.get_running_loop().time() - started < timeout:
@@ -241,8 +272,8 @@ class FakeOrderManager:
         self.orders = []
         self.cancels = []
 
-    def dispatch_cancels(self, order_ids, ts):
-        self.cancels.append((order_ids, ts))
+    def dispatch_cancels(self, order_ids, ts, token_ids=None):
+        self.cancels.append((order_ids, ts, token_ids))
 
     def dispatch_orders(self, quotes, tick_size, neg_risk, ts):
         self.orders.append((quotes, tick_size, neg_risk, ts))

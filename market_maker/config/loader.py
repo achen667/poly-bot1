@@ -87,6 +87,20 @@ class RuntimeConfig:
     web_ui_port: int = 8765
 
 
+@dataclass(frozen=True)
+class CancelToBBODebugConfig:
+    enabled: bool = False
+    verbose_events: bool = False
+    max_samples: int = 2000
+
+
+@dataclass(frozen=True)
+class DebugConfig:
+    cancel_to_bbo: CancelToBBODebugConfig = field(
+        default_factory=CancelToBBODebugConfig
+    )
+
+
 @dataclass
 class AppConfig:
     markets: list[MarketSpec]
@@ -98,6 +112,7 @@ class AppConfig:
     kraken: KrakenConfig
     polymarket: PolymarketConfig
     runtime: RuntimeConfig
+    debug: DebugConfig = field(default_factory=DebugConfig)
     price_source: str = "binance"  # "binance" or "kraken"
 
 
@@ -143,6 +158,14 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
     runtime = RuntimeConfig(**{k: v for k, v in runtime_raw.items()
                                if k in RuntimeConfig.__dataclass_fields__})
 
+    debug_raw = raw.get("debug", {})
+    cancel_to_bbo_raw = debug_raw.get("cancel_to_bbo", {})
+    cancel_to_bbo = CancelToBBODebugConfig(**{
+        k: v for k, v in cancel_to_bbo_raw.items()
+        if k in CancelToBBODebugConfig.__dataclass_fields__
+    })
+    debug = DebugConfig(cancel_to_bbo=cancel_to_bbo)
+
     return AppConfig(
         markets=markets,
         strategy=strategy,
@@ -153,5 +176,6 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
         kraken=kraken,
         polymarket=polymarket,
         runtime=runtime,
+        debug=debug,
         price_source=price_source,
     )

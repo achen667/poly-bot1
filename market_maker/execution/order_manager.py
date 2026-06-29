@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..strategy.quoter import DesiredQuote, QuoteDecision
+from ..utils.logging import CancelToBBODebugTracker
 from .clob_wrapper import ClobClientWrapper
 
 logger = logging.getLogger(__name__)
@@ -63,9 +64,11 @@ class OrderManager:
         self,
         clob: ClobClientWrapper,
         dry_run: bool = True,
+        cancel_to_bbo_debug: Optional[CancelToBBODebugTracker] = None,
     ) -> None:
         self.clob = clob
         self.dry_run = dry_run
+        self._cancel_to_bbo_debug = cancel_to_bbo_debug
 
         # Bounded queues for order/cancel intents
         self._place_queue: asyncio.Queue[OrderIntent] = asyncio.Queue(maxsize=100)
@@ -98,7 +101,12 @@ class OrderManager:
                 except asyncio.CancelledError:
                     pass
 
-    def dispatch_cancels(self, order_ids: list[str], fv_update_ts: float) -> None:
+    def dispatch_cancels(
+        self,
+        order_ids: list[str],
+        fv_update_ts: float,
+        token_ids: Optional[list[str]] = None,
+    ) -> None:
         """
         Fire cancel intent — non-blocking, called from decision loop.
         fv_update_ts is the monotonic timestamp of the fair-value update
@@ -109,6 +117,12 @@ class OrderManager:
         intent = CancelIntent(order_ids=order_ids, timestamp=fv_update_ts)
         try:
             self._cancel_queue.put_nowait(intent)
+            if self._cancel_to_bbo_debug is not None:
+                signal_ts_ns = time.monotonic_ns()
+                for token_id in set(token_ids or []):
+                    self._cancel_to_bbo_debug.record_cancel_signal(
+                        token_id, signal_ts_ns
+                    )
         except asyncio.QueueFull:
             logger.warning("Cancel queue full — dropping cancel intent for %d orders",
                            len(order_ids))

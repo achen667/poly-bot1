@@ -71,6 +71,23 @@ class FakeConnector:
         return FakeConnection(socket)
 
 
+class FakeCancelToBBOTracker:
+    def __init__(self):
+        self.moves = []
+
+    def record_bbo_move(
+        self,
+        token_id,
+        old_best_bid,
+        old_best_ask,
+        new_best_bid,
+        new_best_ask,
+    ):
+        self.moves.append(
+            (token_id, old_best_bid, old_best_ask, new_best_bid, new_best_ask)
+        )
+
+
 def make_feed(**kwargs):
     return PolymarketFeed(
         snapshot_enabled=False,
@@ -193,6 +210,68 @@ def test_best_bid_ask_updates_snapshot_and_mid():
     assert updated == ["token-a"]
 
 
+def test_best_bid_ask_event_notifies_cancel_to_bbo_tracker():
+    tracker = FakeCancelToBBOTracker()
+    feed = make_feed(cancel_to_bbo_debug=tracker)
+    feed.add_tokens("token-a")
+
+    feed._handle_message(json.dumps({
+        "event_type": "best_bid_ask",
+        "asset_id": "token-a",
+        "best_bid": "0.42",
+        "best_ask": "0.44",
+    }))
+
+    assert len(tracker.moves) == 1
+    token_id, old_bid, old_ask, new_bid, new_ask = tracker.moves[0]
+    assert token_id == "token-a"
+    assert math.isnan(old_bid)
+    assert math.isnan(old_ask)
+    assert new_bid == 0.42
+    assert new_ask == 0.44
+
+
+def test_book_event_notifies_cancel_to_bbo_tracker():
+    tracker = FakeCancelToBBOTracker()
+    feed = make_feed(cancel_to_bbo_debug=tracker)
+    feed.add_tokens("token-a")
+
+    feed._handle_message(json.dumps({
+        "event_type": "book",
+        "asset_id": "token-a",
+        "bids": [{"price": "0.41", "size": "10"}],
+        "asks": [{"price": "0.45", "size": "8"}],
+    }))
+
+    assert len(tracker.moves) == 1
+    assert tracker.moves[0][0] == "token-a"
+    assert tracker.moves[0][3:] == (0.41, 0.45)
+
+
+def test_price_change_event_notifies_cancel_to_bbo_tracker():
+    tracker = FakeCancelToBBOTracker()
+    feed = make_feed(cancel_to_bbo_debug=tracker)
+    feed.add_tokens("token-a")
+    feed._handle_message(json.dumps({
+        "event_type": "book",
+        "asset_id": "token-a",
+        "bids": [{"price": "0.41", "size": "10"}],
+        "asks": [{"price": "0.45", "size": "8"}],
+    }))
+    tracker.moves.clear()
+
+    feed._handle_message(json.dumps({
+        "event_type": "price_change",
+        "asset_id": "token-a",
+        "changes": [
+            {"asset_id": "token-a", "side": "BUY", "price": "0.42", "size": "5"},
+            {"asset_id": "token-a", "side": "SELL", "price": "0.44", "size": "5"},
+        ],
+    }))
+
+    assert tracker.moves == [("token-a", 0.41, 0.45, 0.42, 0.44)]
+
+
 @pytest.mark.asyncio
 async def test_rest_snapshot_recovery_seeds_orderbook_after_connect(monkeypatch):
     connector = FakeConnector()
@@ -221,6 +300,33 @@ async def test_rest_snapshot_recovery_seeds_orderbook_after_connect(monkeypatch)
     assert snapshot.best_bid == 0.41
     assert snapshot.best_ask == 0.45
     assert snapshot.mid == 0.43
+
+    await stop_feed(feed, task)
+
+
+@pytest.mark.asyncio
+async def test_rest_snapshot_recovery_does_not_notify_cancel_to_bbo_tracker(monkeypatch):
+    connector = FakeConnector()
+    monkeypatch.setattr(feed_module.websockets, "connect", connector)
+    tracker = FakeCancelToBBOTracker()
+
+    feed = PolymarketFeed(
+        snapshot_enabled=True,
+        fetch_order_book=lambda token_id: {
+            "asset_id": token_id,
+            "bids": [{"price": "0.41", "size": "10"}],
+            "asks": [{"price": "0.45", "size": "8"}],
+        },
+        heartbeat_seconds=100,
+        reconnect_base_seconds=0.001,
+        reconnect_max_seconds=0.001,
+        cancel_to_bbo_debug=tracker,
+    )
+    feed.add_tokens("token-a")
+    task = await run_feed(feed)
+    await wait_until(lambda: math.isfinite(feed.get_mid("token-a")))
+
+    assert tracker.moves == []
 
     await stop_feed(feed, task)
 

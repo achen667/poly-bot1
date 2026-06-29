@@ -62,3 +62,10 @@ runtime:
   web_ui_enabled: true
   web_ui_host: "127.0.0.1"
   web_ui_port: 8765
+
+# Optional debug instrumentation
+debug:
+  cancel_to_bbo:
+    enabled: false            # Measure local cancel-signal -> next Polymarket BBO move latency
+    verbose_events: false     # Log every matched event at DEBUG level
+    max_samples: 2000         # Bounded in-memory sample buffer between metrics reports

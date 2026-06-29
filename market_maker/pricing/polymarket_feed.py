@@ -26,6 +26,8 @@ import requests
 import websockets
 import websockets.exceptions
 
+from ..utils.logging import CancelToBBODebugTracker
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
@@ -85,8 +87,16 @@ class _BookState:
         self._asks: dict[float, float] = {}
         self._lock = threading.Lock()
 
-    def snapshot_update(self, bids: list[dict], asks: list[dict]) -> None:
+    def _best_bid_ask_unlocked(self) -> tuple[float, float]:
+        best_bid = max(self._bids) if self._bids else math.nan
+        best_ask = min(self._asks) if self._asks else math.nan
+        return best_bid, best_ask
+
+    def snapshot_update(
+        self, bids: list[dict], asks: list[dict]
+    ) -> tuple[float, float, float, float]:
         with self._lock:
+            old_best_bid, old_best_ask = self._best_bid_ask_unlocked()
             self._bids = {
                 float(b["price"]): float(b["size"])
                 for b in bids
@@ -97,16 +107,24 @@ class _BookState:
                 for a in asks
                 if float(a["size"]) > 0
             }
+            new_best_bid, new_best_ask = self._best_bid_ask_unlocked()
+        return old_best_bid, old_best_ask, new_best_bid, new_best_ask
 
-    def best_bid_ask_update(self, best_bid: float, best_ask: float) -> None:
+    def best_bid_ask_update(
+        self, best_bid: float, best_ask: float
+    ) -> tuple[float, float, float, float]:
         with self._lock:
+            old_best_bid, old_best_ask = self._best_bid_ask_unlocked()
             if math.isfinite(best_bid):
                 self._bids = {best_bid: 1.0}
             if math.isfinite(best_ask):
                 self._asks = {best_ask: 1.0}
+            new_best_bid, new_best_ask = self._best_bid_ask_unlocked()
+        return old_best_bid, old_best_ask, new_best_bid, new_best_ask
 
-    def apply_changes(self, changes: list[dict]) -> None:
+    def apply_changes(self, changes: list[dict]) -> tuple[float, float, float, float]:
         with self._lock:
+            old_best_bid, old_best_ask = self._best_bid_ask_unlocked()
             for ch in changes:
                 book = self._bids if ch["side"] == "BUY" else self._asks
                 price = float(ch["price"])
@@ -115,29 +133,29 @@ class _BookState:
                     book.pop(price, None)
                 else:
                     book[price] = size
+            new_best_bid, new_best_ask = self._best_bid_ask_unlocked()
+        return old_best_bid, old_best_ask, new_best_bid, new_best_ask
 
     @property
     def best_bid(self) -> float:
         with self._lock:
-            return max(self._bids) if self._bids else math.nan
+            return self._best_bid_ask_unlocked()[0]
 
     @property
     def best_ask(self) -> float:
         with self._lock:
-            return min(self._asks) if self._asks else math.nan
+            return self._best_bid_ask_unlocked()[1]
 
     @property
     def mid(self) -> float:
         with self._lock:
-            bb = max(self._bids) if self._bids else math.nan
-            ba = min(self._asks) if self._asks else math.nan
+            bb, ba = self._best_bid_ask_unlocked()
         return (bb + ba) / 2.0 if math.isfinite(bb) and math.isfinite(ba) else math.nan
 
     @property
     def spread(self) -> float:
         with self._lock:
-            bb = max(self._bids) if self._bids else math.nan
-            ba = min(self._asks) if self._asks else math.nan
+            bb, ba = self._best_bid_ask_unlocked()
         return (ba - bb) if math.isfinite(bb) and math.isfinite(ba) else math.nan
 
 
@@ -160,6 +178,7 @@ class PolymarketFeed:
         reconnect_max_seconds: float = 15.0,
         snapshot_enabled: bool = True,
         fetch_order_book: Optional[Callable[[str], dict | Awaitable[dict]]] = None,
+        cancel_to_bbo_debug: Optional[CancelToBBODebugTracker] = None,
     ) -> None:
         self._ws_url = ws_url
         self._clob_url = clob_url
@@ -171,6 +190,7 @@ class PolymarketFeed:
         self._reconnect_max_seconds = reconnect_max_seconds
         self._snapshot_enabled = snapshot_enabled
         self._fetch_order_book = fetch_order_book or self._fetch_order_book_from_rest
+        self._cancel_to_bbo_debug = cancel_to_bbo_debug
 
         self._token_ids: list[str] = []
         self._subscribed_token_ids: list[str] = []
@@ -525,28 +545,60 @@ class PolymarketFeed:
         if event == "best_bid_ask":
             if book is None:
                 return
-            book.best_bid_ask_update(
+            old_best_bid, old_best_ask, new_best_bid, new_best_ask = book.best_bid_ask_update(
                 _parse_price(msg.get("best_bid")),
                 _parse_price(msg.get("best_ask")),
             )
+            if self._cancel_to_bbo_debug is not None:
+                self._cancel_to_bbo_debug.record_bbo_move(
+                    asset,
+                    old_best_bid,
+                    old_best_ask,
+                    new_best_bid,
+                    new_best_ask,
+                )
             if self._on_book_update:
                 self._on_book_update(asset)
 
         elif event == "book":
             if book is None:
                 return
-            book.snapshot_update(msg.get("bids", []), msg.get("asks", []))
+            old_best_bid, old_best_ask, new_best_bid, new_best_ask = book.snapshot_update(
+                msg.get("bids", []), msg.get("asks", [])
+            )
+            if self._cancel_to_bbo_debug is not None:
+                self._cancel_to_bbo_debug.record_bbo_move(
+                    asset,
+                    old_best_bid,
+                    old_best_ask,
+                    new_best_bid,
+                    new_best_ask,
+                )
             if self._on_book_update:
                 self._on_book_update(asset)
 
         elif event == "price_change":
             changes = msg.get("changes") or msg.get("price_changes", [])
-            updated_assets = set()
+            changes_by_asset: dict[str, list[dict]] = {}
             for ch in changes:
                 ch_asset = ch.get("asset_id", asset)
+                changes_by_asset.setdefault(ch_asset, []).append(ch)
+
+            updated_assets = set()
+            for ch_asset, asset_changes in changes_by_asset.items():
                 ch_book = self._books.get(ch_asset)
                 if ch_book is not None:
-                    ch_book.apply_changes([ch])
+                    old_best_bid, old_best_ask, new_best_bid, new_best_ask = (
+                        ch_book.apply_changes(asset_changes)
+                    )
+                    if self._cancel_to_bbo_debug is not None:
+                        self._cancel_to_bbo_debug.record_bbo_move(
+                            ch_asset,
+                            old_best_bid,
+                            old_best_ask,
+                            new_best_bid,
+                            new_best_ask,
+                        )
                     updated_assets.add(ch_asset)
             if self._on_book_update:
                 for updated_asset in updated_assets:

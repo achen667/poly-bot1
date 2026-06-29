@@ -49,6 +49,7 @@ from .utils.logging import (
     setup_async_logging,
     shutdown_logging,
     LatencyTracker,
+    CancelToBBODebugTracker,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,9 @@ class MarketMakingBot:
         self._last_fv: dict[str, float] = {}  # market_slug -> last fair value
         self._last_quote_prices: dict[str, tuple[tuple[str, float], ...]] = {}
 
+        # --- Optional debug instrumentation ---
+        self._cancel_to_bbo_debug: Optional[CancelToBBODebugTracker] = None
+
     async def run(self) -> None:
         """Main entry point — runs until interrupted."""
         cfg = self.config
@@ -126,10 +130,23 @@ class MarketMakingBot:
         # 2. Quoter
         self._quoter = Quoter(cfg.strategy, cfg.signals)
 
+        # 2.5 Optional cancel-to-BBO instrumentation
+        if cfg.debug.cancel_to_bbo.enabled:
+            self._cancel_to_bbo_debug = CancelToBBODebugTracker(
+                verbose_events=cfg.debug.cancel_to_bbo.verbose_events,
+                max_samples=cfg.debug.cancel_to_bbo.max_samples,
+            )
+            logger.info(
+                "Cancel-to-BBO debug enabled: verbose_events=%s max_samples=%d",
+                cfg.debug.cancel_to_bbo.verbose_events,
+                cfg.debug.cancel_to_bbo.max_samples,
+            )
+
         # 3. Order manager
         self._order_manager = OrderManager(
             clob=self._clob,
             dry_run=cfg.runtime.dry_run,
+            cancel_to_bbo_debug=self._cancel_to_bbo_debug,
         )
 
         # 4. Risk manager
@@ -178,6 +195,7 @@ class MarketMakingBot:
             ws_url=cfg.polymarket.ws_url,
             clob_url=cfg.clob.host,
             on_book_update=on_poly_book_update,
+            cancel_to_bbo_debug=self._cancel_to_bbo_debug,
         )
 
         # 8. Create pricing engines
@@ -379,7 +397,11 @@ class MarketMakingBot:
 
             # --- Step 2: Cancel all live orders for this market ---
             if cancel_ids:
-                self._order_manager.dispatch_cancels(cancel_ids, update.timestamp)
+                self._order_manager.dispatch_cancels(
+                    cancel_ids,
+                    update.timestamp,
+                    token_ids=[update.yes_token_id, update.no_token_id],
+                )
 
             # --- Step 3: Risk check per quote, then dispatch ---
             open_count = self._reconciler.get_open_order_count()
@@ -462,6 +484,8 @@ class MarketMakingBot:
             cancel_lats, place_lats = self._order_manager.get_and_reset_latencies()
             self.latency.ingest(cancel_lats, place_lats)
             self.latency.report_and_reset()
+            if self._cancel_to_bbo_debug is not None:
+                self._cancel_to_bbo_debug.report_and_reset()
 
             # Log state summary
             state = self._reconciler.state
