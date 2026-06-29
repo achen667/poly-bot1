@@ -50,7 +50,7 @@ market_maker/
 ├── strategy/
 │   └── quoter.py              # fair_value + signals → desired quotes
 ├── execution/
-│   ├── clob_wrapper.py        # py_clob_client wrapper (limit orders, bulk cancel)
+│   ├── clob_wrapper.py        # py_clob_client_v2 wrapper (limit orders, bulk cancel)
 │   └── order_manager.py       # Cancel-first dispatch via async queues
 ├── state/
 │   └── reconciler.py          # User-channel WS, source of truth

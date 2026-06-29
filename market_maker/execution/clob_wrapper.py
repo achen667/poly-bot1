@@ -1,5 +1,5 @@
 """
-execution/clob_wrapper.py — Polymarket CLOB client wrapper with limit order support.
+execution/clob_wrapper.py — Polymarket CLOB v2 client wrapper with limit order support.
 
 Polymarket CLOB API constraints:
   - Tick sizes: 0.1, 0.01, 0.001, 0.0001 (per market, dynamic at price >0.96 or <0.04)
@@ -8,11 +8,11 @@ Polymarket CLOB API constraints:
   - Bulk cancel: cancel_orders([ids]) — single API call for multiple cancels
   - Cancel all: cancel_all()
   - Cancel by market: cancel_market_orders(market, asset_id)
-  - Open orders: get_orders(OpenOrderParams(market=..., asset_id=...))
+  - Open orders: get_open_orders(OpenOrderParams(market=..., asset_id=...))
   - Min order size: ~$1 / 1 share
   - Signing: ECC signing per order, 100-2000ms — offload to thread executor
 
-All sync py_clob_client calls are offloaded to a thread executor to avoid
+All sync py_clob_client_v2 calls are offloaded to a thread executor to avoid
 blocking the event loop. The signer/session is initialized once at startup.
 """
 from __future__ import annotations
@@ -22,17 +22,23 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Optional
 
 from eth_account import Account
-from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import (
+from py_clob_client_v2 import (
+    AssetType,
+    BalanceAllowanceParams,
+    ClobClient,
     OrderArgs,
+    OrderMarketCancelParams,
+    OrderPayload,
     OrderType,
     OpenOrderParams,
     PartialCreateOrderOptions,
+    Side,
+    SignatureTypeV2,
 )
-from py_clob_client.order_builder.constants import BUY, SELL
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +65,10 @@ def load_private_key_from_keystore(keystore_path: str, password: Optional[str] =
 
 class ClobClientWrapper:
     """
-    Async wrapper around py_clob_client for limit order market making.
+    Async wrapper around py_clob_client_v2 for limit order market making.
 
     All CLOB operations are offloaded to a thread executor since
-    py_clob_client uses synchronous requests + ECC signing.
+    py_clob_client_v2 uses synchronous requests + ECC signing.
     """
 
     def __init__(
@@ -79,16 +85,17 @@ class ClobClientWrapper:
         self.clob_host = clob_host
         self.chain_id = chain_id
         self.gnosis_safe_address = gnosis_safe_address
+        self.signature_type = SignatureTypeV2.POLY_GNOSIS_SAFE
 
         # First client to derive API creds
         temp_client = ClobClient(
             host=clob_host,
             key=self.private_key,
             chain_id=chain_id,
-            signature_type=2,
+            signature_type=self.signature_type,
             funder=gnosis_safe_address,
         )
-        creds = temp_client.create_or_derive_api_creds()
+        creds = temp_client.create_or_derive_api_key()
         self.api_creds = creds
 
         # Final client with creds
@@ -97,7 +104,7 @@ class ClobClientWrapper:
             key=self.private_key,
             creds=creds,
             chain_id=chain_id,
-            signature_type=2,
+            signature_type=self.signature_type,
             funder=gnosis_safe_address,
         )
 
@@ -119,7 +126,7 @@ class ClobClientWrapper:
         Create, sign, and post a GTC limit order.
         Offloaded to thread executor to avoid blocking the event loop.
         """
-        clob_side = BUY if side.upper() == "BUY" else SELL
+        clob_side = Side.BUY if side.upper() == "BUY" else Side.SELL
 
         order_args = OrderArgs(
             token_id=token_id,
@@ -135,37 +142,31 @@ class ClobClientWrapper:
 
         loop = asyncio.get_running_loop()
 
-        sign_ts = time.monotonic()
-        signed_order = await loop.run_in_executor(
-            _SIGNER_POOL,
-            self.client.create_order,
-            order_args,
-            options,
-        )
-        sign_ms = (time.monotonic() - sign_ts) * 1000
-
         post_ts = time.monotonic()
         response = await loop.run_in_executor(
             _SIGNER_POOL,
-            self.client.post_order,
-            signed_order,
-            OrderType.GTC,
-            True  #post_only=True
+            partial(
+                self.client.create_and_post_order,
+                order_args=order_args,
+                options=options,
+                order_type=OrderType.GTC,
+                post_only=True,
+            ),
         )
         post_ms = (time.monotonic() - post_ts) * 1000
 
         order_id = response.get("id") or response.get("orderID", "unknown")
         logger.info(
             "Limit order posted — side=%s price=%.4f size=%.1f token=%.8s… "
-            "order_id=%.8s… sign=%.0fms post=%.0fms",
-            side, price, size, token_id, order_id, sign_ms, post_ms,
+            "order_id=%.8s… post=%.0fms",
+            side, price, size, token_id, order_id, post_ms,
         )
         return response
 
     async def cancel_order(self, order_id: str) -> dict:
         loop = asyncio.get_running_loop()
         response = await loop.run_in_executor(
-            _SIGNER_POOL, self.client.cancel, order_id
+            _SIGNER_POOL, self.client.cancel_order, OrderPayload(orderID=order_id)
         )
         logger.info("Order cancelled — order_id=%.8s…", order_id)
         return response
@@ -191,8 +192,12 @@ class ClobClientWrapper:
 
     async def cancel_market_orders(self, condition_id: str, asset_id: str = "") -> dict:
         loop = asyncio.get_running_loop()
+        payload = OrderMarketCancelParams(
+            market=condition_id or None,
+            asset_id=asset_id or None,
+        )
         response = await loop.run_in_executor(
-            _SIGNER_POOL, self.client.cancel_market_orders, condition_id, asset_id
+            _SIGNER_POOL, self.client.cancel_market_orders, payload
         )
         logger.info("Cancelled market orders — condition=%.8s…", condition_id)
         return response
@@ -207,7 +212,7 @@ class ClobClientWrapper:
         if market:
             params.market = market
         response = await loop.run_in_executor(
-            _SIGNER_POOL, self.client.get_orders, params
+            _SIGNER_POOL, self.client.get_open_orders, params
         )
         return response if isinstance(response, list) else []
 
@@ -219,7 +224,11 @@ class ClobClientWrapper:
 
     async def get_balance(self, token_id: str) -> float:
         loop = asyncio.get_running_loop()
+        params = BalanceAllowanceParams(
+            asset_type=AssetType.CONDITIONAL,
+            token_id=token_id,
+        )
         response = await loop.run_in_executor(
-            _SIGNER_POOL, self.client.get_balance, token_id
+            _SIGNER_POOL, self.client.get_balance_allowance, params
         )
         return float(response.get("balance", 0.0)) if isinstance(response, dict) else 0.0
